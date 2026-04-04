@@ -1,0 +1,8 @@
+.vscode/
+camera/build/
+camera_gateway/build/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/Makefile
+**/cmake_install.cmake
+**/*.o
