@@ -1,70 +1,35 @@
 #include "CameraDevice.h"
-// #include <iostream>
-// #include <fcntl.h>    // 包含 open 等系统调用
-// #include <unistd.h>   // 包含 close 等系统调用
-// #include <cerrno>     // 包含错误码
-// #include <cstdio>     // 包含 perror
 
-// 终极像素分拣器：YUYV -> YUV420P
-void yuyv_to_yuv420p(const unsigned char *in_yuyv, unsigned char *out_yuv420p, int width, int height) {
-    // 1. 划分三大箱子的起始地址
-    // Y 箱子：从头开始，大小是 width * height
-    unsigned char *y_plane = out_yuv420p; 
-    // U 箱子：紧挨着 Y 箱子的末尾，大小是 width * height / 4
-    unsigned char *u_plane = out_yuv420p + (width * height); 
-    // V 箱子：紧挨着 U 箱子的末尾
-    unsigned char *v_plane = out_yuv420p + (width * height) + (width * height / 4); 
-
-    int in_idx = 0; // 读取 YUYV 数组的索引
-
-    // 2. 遍历图像的每一行和每一列
-    for (int i = 0; i < height; ++i) {          // 遍历行 (0 到 479)
-        for (int j = 0; j < width; j += 2) {    // 遍历列，每次跳 2 步 (处理 2 个像素)
-            
-            // 从传送带上连续拿下 4 个字节 (Y0, U0, Y1, V0)
-            unsigned char y0 = in_yuyv[in_idx++];
-            unsigned char u  = in_yuyv[in_idx++];
-            unsigned char y1 = in_yuyv[in_idx++];
-            unsigned char v  = in_yuyv[in_idx++];
-
-            y_plane[i * width + j]     = y0;
-            y_plane[i * width + j + 1] = y1;
-
-            // 动作 B：把 U 和 V 扔进对应的箱子
-            // 核心规则：YUV420 要求 4 个像素共用一组 UV
-            // 只在偶数行 (i % 2 == 0) 收集 UV
-            if (i % 2 == 0) {
-                // 计算 UV 在 U/V 箱子里的精确位置
-                int uv_idx = (i / 2) * (width / 2) + (j / 2);
-                u_plane[uv_idx] = u;
-                v_plane[uv_idx] = v;
-            }
-        }
-    }
-}
-
+// 构造函数
 CameraDevice::CameraDevice():fd(-1){
     std::cout << "CameraDevice 初始化 " << std::endl;
-    fd = open("/dev/video0", O_RDWR);
+    
+    // 1. 切换到 ISP 输出节点
+    fd = open("/dev/video13", O_RDWR);
     if (fd < 0) {
-        std::cerr << "摄像头打开失败。" << std::endl;
+        std::cerr << "摄像头打开失败。请检查是否使用 root 权限运行！" << std::endl;
         perror("error");
         exit(EXIT_FAILURE);
     }
     std::cout << "成功握手，文件描述符 fd = " << fd << std::endl;
-    struct v4l2_capability cap;//创建空白户口本
-    if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) {//查fd户口本存到cap
+    
+    struct v4l2_capability cap;
+    if (ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) {
         std::cerr << "查询摄像头能力失败。" << std::endl;
         perror("error");
         close(fd);
-        exit(EXIT_FAILURE);}
-    if ((cap.capabilities & V4L2_CAP_VIDEO_CAPTURE)==0){
-        std::cerr << "设备不支持视频捕捉。" << std::endl;
+        exit(EXIT_FAILURE);
+    }
+    
+    // 2. 检查多平面 (MPLANE) 捕捉能力
+    if ((cap.capabilities & V4L2_CAP_VIDEO_CAPTURE_MPLANE) == 0){
+        std::cerr << "设备不支持视频捕捉或非多平面(Multiplanar)架构。" << std::endl;
         close(fd);
         exit(EXIT_FAILURE);
     }
-    std::cout << "摄像头驱动: " << cap.driver << std::endl;
+    std::cout << "硬件摄像头驱动: " << cap.driver << std::endl;
 }
+
 CameraDevice::~CameraDevice(){
     if (fd >= 0) {
         close(fd);
@@ -74,14 +39,17 @@ CameraDevice::~CameraDevice(){
 }
 
 void CameraDevice::initCamera() {
-    std::cout << "正在初始化摄像头..." << std::endl;
-    struct v4l2_format fmt ;
-    memset(&fmt, 0, sizeof(fmt)); // 清空结构体
-    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; // 指定视频捕捉类型
-    fmt.fmt.pix.width = 640; // 设置宽度
-    fmt.fmt.pix.height = 480; // 设置高度
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV; // 设置像素格式
-    fmt.fmt.pix.field = V4L2_FIELD_NONE; // 设置扫描方式
+    std::cout << "正在初始化多平面摄像头..." << std::endl;
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt)); 
+    
+    // 3. 配置为多平面格式
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE; 
+    fmt.fmt.pix_mp.width = 1920;  // 1080P 宽度
+    fmt.fmt.pix_mp.height = 1080; // 1080P 高度
+    fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12; // NV12 格式
+    fmt.fmt.pix_mp.field = V4L2_FIELD_ANY; 
+
     if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
         std::cerr << "设置摄像头格式失败。" << std::endl;
         perror("error");
@@ -90,24 +58,33 @@ void CameraDevice::initCamera() {
     }
 
     struct v4l2_requestbuffers req;
-    memset(&req, 0, sizeof(req)); // 清空结构体
-    req.count = 4; // 请求 4 个缓冲区
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE; // 指定缓冲区
-    req.memory = V4L2_MEMORY_MMAP; // 指定内存映射
+    memset(&req, 0, sizeof(req)); 
+    req.count = 4; 
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE; // 多平面缓冲
+    req.memory = V4L2_MEMORY_MMAP; 
+    
     if (ioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
         std::cerr << "请求缓冲区失败。" << std::endl;
         perror("error");
         close(fd);
-        exit(EXIT_FAILURE);}
-    int bufferCount = req.count; // 保存缓冲区数量
-    buffers = new VideoBuffer[bufferCount]; // 分配缓冲区数组
+        exit(EXIT_FAILURE);
+    }
+    
+    bufferCount = req.count; 
+    buffers = new VideoBuffer[bufferCount]; 
     
     for (int i = 0 ; i < bufferCount ;++i){
         struct v4l2_buffer buf;
+        struct v4l2_plane planes[1]; // 4. 必须定义平面数组
+        
         memset(&buf, 0, sizeof(buf));
-        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        memset(planes, 0, sizeof(planes));
+        
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
         buf.memory = V4L2_MEMORY_MMAP;
-        buf.index = i; // 告诉内核你要查询/操作第几个盘子
+        buf.index = i; 
+        buf.m.planes = planes; // 绑定平面指针
+        buf.length = 1;        // NV12 在此驱动中占用 1 个平面
 
         if (ioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
             std::cerr << "查询缓冲区失败。" << std::endl;
@@ -116,14 +93,16 @@ void CameraDevice::initCamera() {
             exit(EXIT_FAILURE);
         }
 
-        buffers[i].length = buf.length; // 保存缓冲区长度
-        buffers[i].start = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset); // 内存映射
+        buffers[i].length = buf.m.planes[0].length; 
+        buffers[i].start = mmap(NULL, buf.m.planes[0].length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.planes[0].m.mem_offset); 
+        
         if (buffers[i].start == MAP_FAILED) {
             std::cerr << "内存映射失败。" << std::endl;
             perror("error");
             close(fd);
             exit(EXIT_FAILURE);
         }
+        
         if (ioctl(fd, VIDIOC_QBUF, &buf) < 0) {
             std::cerr << "缓冲区入队 (QBUF) 失败。" << std::endl;
             perror("error");
@@ -131,28 +110,32 @@ void CameraDevice::initCamera() {
             exit(EXIT_FAILURE);
         }
     }
-    std::cout << " 4个缓冲区内存映射完毕，并已入队！" << std::endl;
+    std::cout << " 4个多平面缓冲区内存映射完毕，并已入队！" << std::endl;
 }
 
 void CameraDevice::startStream() {
-    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     
-    // 调用 ioctl 传入 VIDIOC_STREAMON 和 &type
     if (ioctl(fd, VIDIOC_STREAMON, &type) < 0) {
-        // 报错并退出
+        std::cerr << "开启视频流失败！" << std::endl;
+        exit(EXIT_FAILURE);
     }
-    std::cout << " 摄像头已通电开机！视频流开始涌入..." << std::endl;
+    std::cout << " ISP 硬件加速视频流已启动！" << std::endl;
 }
 
-// 外部提前准备好用来装 YUV 数据的空数组 out_yuv
 bool CameraDevice::captureFrame(unsigned char* out_yuv) {
     struct v4l2_buffer buf;
+    struct v4l2_plane planes[1];
+    
     memset(&buf, 0, sizeof(buf));
-    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    memset(planes, 0, sizeof(planes));
+    
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     buf.memory = V4L2_MEMORY_MMAP;
+    buf.m.planes = planes;
+    buf.length = 1;
 
-    // 1. 设置 2 秒超时防死锁雷达
-    fd_set fds; FD_ZERO(&fds); FD_SET(fd, &fds);//获取脏乱差描述符名单，清空，填入摄像头fd
+    fd_set fds; FD_ZERO(&fds); FD_SET(fd, &fds);
     struct timeval tv; tv.tv_sec = 2; tv.tv_usec = 0;
     int r = select(fd + 1, &fds, NULL, NULL, &tv);
     if (r <= 0) {
@@ -160,15 +143,12 @@ bool CameraDevice::captureFrame(unsigned char* out_yuv) {
         return false;
     }
 
-    // 2. 出队 (DQBUF)
     if (ioctl(fd, VIDIOC_DQBUF, &buf) < 0) return false;
 
-    // 3. 撕裂像素 ，把结果写到 out_yuv 
-    yuyv_to_yuv420p((unsigned char*)buffers[buf.index].start, out_yuv, 640, 480);
+    // 5. 零拷贝：直接把完美的 NV12 数据复制到水池
+    memcpy(out_yuv, buffers[buf.index].start, buf.m.planes[0].bytesused);
 
-    // 4. 入队还盘子 (QBUF)
     if (ioctl(fd, VIDIOC_QBUF, &buf) < 0) return false;
 
     return true;
 }
-
