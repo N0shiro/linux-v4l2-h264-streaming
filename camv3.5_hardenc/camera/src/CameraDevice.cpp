@@ -1,7 +1,46 @@
 #include "CameraDevice.h"
 
+#include <algorithm>
+#include <cstdint>
+
+namespace {
+void print_fourcc(__u32 fourcc) {
+    char tag[5] = {
+        static_cast<char>(fourcc & 0xFF),
+        static_cast<char>((fourcc >> 8) & 0xFF),
+        static_cast<char>((fourcc >> 16) & 0xFF),
+        static_cast<char>((fourcc >> 24) & 0xFF),
+        '\0'
+    };
+    std::cout << " 实际协商像素格式: " << tag << std::endl;
+}
+
+uint32_t derive_vir_height(uint32_t size_image, uint32_t bytes_per_line, uint32_t visible_height) {
+    if (size_image == 0 || bytes_per_line == 0) {
+        return visible_height;
+    }
+
+    uint64_t numerator = static_cast<uint64_t>(size_image) * 2;
+    uint64_t denominator = static_cast<uint64_t>(bytes_per_line) * 3;
+    if (denominator == 0) {
+        return visible_height;
+    }
+
+    uint32_t derived = static_cast<uint32_t>(numerator / denominator);
+    return std::max(derived, visible_height);
+}
+}
+
 // 构造函数
-CameraDevice::CameraDevice():fd(-1){
+CameraDevice::CameraDevice()
+    : fd(-1),
+      buffers(nullptr),
+      bufferCount(0),
+      width(0),
+      height(0),
+      bytesPerLine(0),
+      sizeImage(0),
+      sourceVirHeight(0) {
     std::cout << "CameraDevice 初始化 " << std::endl;
     
     // 1. 切换到 ISP 输出节点
@@ -31,6 +70,12 @@ CameraDevice::CameraDevice():fd(-1){
 }
 
 CameraDevice::~CameraDevice(){
+    for (int i = 0; i < bufferCount; ++i) {
+        if (buffers[i].start != nullptr && buffers[i].start != MAP_FAILED) {
+            munmap(buffers[i].start, buffers[i].length);
+        }
+    }
+
     if (fd >= 0) {
         close(fd);
         std::cout << "CameraDevice 已安全关闭。" << std::endl;
@@ -56,6 +101,22 @@ void CameraDevice::initCamera() {
         close(fd);
         exit(EXIT_FAILURE);
     }
+
+    width = static_cast<int>(fmt.fmt.pix_mp.width);
+    height = static_cast<int>(fmt.fmt.pix_mp.height);
+    bytesPerLine = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+    if (bytesPerLine == 0) {
+        bytesPerLine = static_cast<uint32_t>(width);
+    }
+    sizeImage = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+    sourceVirHeight = derive_vir_height(sizeImage, bytesPerLine, static_cast<uint32_t>(height));
+
+    print_fourcc(fmt.fmt.pix_mp.pixelformat);
+    std::cout << " 实际协商分辨率: " << width
+              << "x" << height << std::endl;
+    std::cout << " 实际 bytesperline: " << bytesPerLine
+              << " | sizeimage: " << sizeImage
+              << " | 推导源 VirHeight: " << sourceVirHeight << std::endl;
 
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req)); 
@@ -145,10 +206,50 @@ bool CameraDevice::captureFrame(unsigned char* out_yuv) {
 
     if (ioctl(fd, VIDIOC_DQBUF, &buf) < 0) return false;
 
-    // 5. 零拷贝：直接把完美的 NV12 数据复制到水池
-    memcpy(out_yuv, buffers[buf.index].start, buf.m.planes[0].bytesused);
+    const auto* src = static_cast<const uint8_t*>(buffers[buf.index].start);
+    uint32_t frameBytes = buf.m.planes[0].bytesused;
+    uint32_t sourceStride = bytesPerLine == 0 ? static_cast<uint32_t>(width) : bytesPerLine;
+    uint32_t runtimeVirHeight = derive_vir_height(
+        frameBytes == 0 ? sizeImage : frameBytes,
+        sourceStride,
+        static_cast<uint32_t>(height)
+    );
+    const size_t packedYSize = static_cast<size_t>(width) * height;
+
+    const uint8_t* srcY = src;
+    const uint8_t* srcUV = src + static_cast<size_t>(sourceStride) * runtimeVirHeight;
+    uint8_t* dstY = out_yuv;
+    uint8_t* dstUV = out_yuv + packedYSize;
+
+    for (int row = 0; row < height; ++row) {
+        std::memcpy(
+            dstY + static_cast<size_t>(row) * width,
+            srcY + static_cast<size_t>(row) * sourceStride,
+            static_cast<size_t>(width)
+        );
+    }
+
+    for (int row = 0; row < height / 2; ++row) {
+        std::memcpy(
+            dstUV + static_cast<size_t>(row) * width,
+            srcUV + static_cast<size_t>(row) * sourceStride,
+            static_cast<size_t>(width)
+        );
+    }
 
     if (ioctl(fd, VIDIOC_QBUF, &buf) < 0) return false;
 
     return true;
+}
+
+int CameraDevice::getWidth() const {
+    return width;
+}
+
+int CameraDevice::getHeight() const {
+    return height;
+}
+
+size_t CameraDevice::getPackedFrameSize() const {
+    return static_cast<size_t>(width) * height * 3 / 2;
 }

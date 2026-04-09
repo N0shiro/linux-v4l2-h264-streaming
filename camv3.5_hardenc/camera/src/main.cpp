@@ -1,5 +1,6 @@
 #include "CameraDevice.h"
 #include "H264Encoder.h"
+#include "IspController.h"
 #include "RingBuffer.h"
 #include <iostream>
 #include <thread>
@@ -11,6 +12,8 @@
 #include <csignal>
 #include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <string>
 
 std::atomic<bool> is_running(true);
 
@@ -56,15 +59,27 @@ int main() {
 
     std::cout << " 流媒体发送端启动！(底层驱动：多平面架构 NV12)" << std::endl;
 
+    const char* iq_dir_env = std::getenv("CAMV3_IQ_DIR");
+    std::string iq_dir = iq_dir_env != nullptr ? iq_dir_env : "/etc/iqfiles";
+
+    int sensor_id = 0;
+    const char* sensor_id_env = std::getenv("CAMV3_SENSOR_ID");
+    if (sensor_id_env != nullptr) {
+        sensor_id = std::atoi(sensor_id_env);
+    }
+
+    IspController isp(sensor_id, 30, iq_dir);
+    if (!isp.start()) {
+        std::cerr << " AIQ 未能启动，继续使用当前 ISP 状态。" << std::endl;
+    }
+
     CameraDevice camera;
     camera.initCamera();
     camera.startStream();
 
-    // 提升分辨率为 1920x1080，帧率 30
-    H264Encoder encoder(1920, 1080, 30);
+    H264Encoder encoder(camera.getWidth(), camera.getHeight(), 30);
     
-    // 更新水池大小，1080P 的 NV12 数据每帧为 3MB 左右
-    int frame_size = 1920 * 1080 * 3 / 2;
+    int frame_size = static_cast<int>(camera.getPackedFrameSize());
     RingBuffer ring_buffer(5, frame_size); 
 
     std::thread capture_thread([&]() {

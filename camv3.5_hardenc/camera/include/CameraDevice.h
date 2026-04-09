@@ -1,3 +1,6 @@
+#pragma once
+
+#include <cstddef>
 #include <fcntl.h>
 #include <unistd.h>
 #include <iostream>
@@ -22,8 +25,16 @@ public:
     void startStream();
     void captureOneTestFrame();
     bool captureFrame(unsigned char* out_yuv);
+    int getWidth() const;
+    int getHeight() const;
+    size_t getPackedFrameSize() const;
 private:
     int fd; // 文件描述符，代表与摄像头设备的连接   
     VideoBuffer* buffers; // 用于存储内存映射的缓冲区信息
     int bufferCount; // 缓冲区的数量
+    int width;
+    int height;
+    uint32_t bytesPerLine;
+    uint32_t sizeImage;
+    uint32_t sourceVirHeight;
 };

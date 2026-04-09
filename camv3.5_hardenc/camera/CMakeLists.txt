@@ -62,9 +62,18 @@ find_library(ASOUND_LIBRARY
     NO_CMAKE_FIND_ROOT_PATH
 )
 
-if(NOT ROCKIT_INCLUDE_DIR OR NOT ROCKIT_LIBRARY OR NOT ROCKCHIP_MPP_LIBRARY OR NOT DRM_LIBRARY OR NOT ASOUND_LIBRARY)
+find_library(RKAIQ_LIBRARY
+    NAMES rkaiq
+    HINTS ${ROCKIT_ROOT}
+    PATH_SUFFIXES
+        lib
+        usr/lib
+    NO_CMAKE_FIND_ROOT_PATH
+)
+
+if(NOT ROCKIT_INCLUDE_DIR OR NOT ROCKIT_LIBRARY OR NOT ROCKCHIP_MPP_LIBRARY OR NOT DRM_LIBRARY OR NOT ASOUND_LIBRARY OR NOT RKAIQ_LIBRARY)
     message(FATAL_ERROR
-        "Rockchip VENC libraries not found. Pass -DROCKIT_ROOT=/path/to/sdk/output/out/media_out"
+        "Rockchip media/AIQ libraries not found. Pass -DROCKIT_ROOT=/path/to/sdk/output/out/media_out"
     )
 endif()
 
@@ -72,6 +81,7 @@ add_executable(camera
     src/main.cpp
     src/CameraDevice.cpp
     src/H264Encoder.cpp
+    src/IspController.cpp
     src/RingBuffer.cpp
 )
 
@@ -79,6 +89,7 @@ target_include_directories(camera
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${ROCKIT_INCLUDE_DIR}
+        ${ROCKIT_INCLUDE_DIR}/rkaiq
 )
 
 target_link_libraries(camera
@@ -87,6 +98,7 @@ target_link_libraries(camera
         ${ROCKCHIP_MPP_LIBRARY}
         ${DRM_LIBRARY}
         ${ASOUND_LIBRARY}
+        ${RKAIQ_LIBRARY}
         Threads::Threads
         ${CMAKE_DL_LIBS}
         m
