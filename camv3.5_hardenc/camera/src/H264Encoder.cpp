@@ -8,6 +8,9 @@ namespace {
 constexpr int kStreamPackCount = 8;
 constexpr int kDefaultBitrateKbps = 4096;
 constexpr int kVencTimeoutMs = 2000;
+constexpr RK_U32 kVencStreamBufCnt = 1;
+constexpr RK_U32 kVencMaxStrmCnt = 1;
+constexpr RK_U32 kVencPollWakeUpFrmCnt = 1;
 
 PIXEL_FORMAT_E detect_input_pixel_format() {
     const char* order = std::getenv("CAMV3_CHROMA_ORDER");
@@ -209,7 +212,7 @@ bool H264Encoder::initEncoder() {
     attr.stVencAttr.u32PicHeight = static_cast<RK_U32>(height);
     attr.stVencAttr.u32VirWidth = vir_width;
     attr.stVencAttr.u32VirHeight = vir_height;
-    attr.stVencAttr.u32StreamBufCnt = 3;
+    attr.stVencAttr.u32StreamBufCnt = kVencStreamBufCnt;
     attr.stVencAttr.u32BufSize = static_cast<RK_U32>(input_buffer_size);
     attr.stVencAttr.bByFrame = RK_TRUE;
 
@@ -227,6 +230,22 @@ bool H264Encoder::initEncoder() {
         return false;
     }
     channel_created = true;
+
+    VENC_CHN_PARAM_S chn_param;
+    std::memset(&chn_param, 0, sizeof(chn_param));
+    ret = RK_MPI_VENC_GetChnParam(channel_id, &chn_param);
+    if (ret != RK_SUCCESS) {
+        std::cerr << " RK_MPI_VENC_GetChnParam 失败: 0x" << std::hex << ret << std::dec << std::endl;
+        return false;
+    }
+
+    chn_param.u32MaxStrmCnt = kVencMaxStrmCnt;
+    chn_param.u32PollWakeUpFrmCnt = kVencPollWakeUpFrmCnt;
+    ret = RK_MPI_VENC_SetChnParam(channel_id, &chn_param);
+    if (ret != RK_SUCCESS) {
+        std::cerr << " RK_MPI_VENC_SetChnParam 失败: 0x" << std::hex << ret << std::dec << std::endl;
+        return false;
+    }
 
     VENC_RECV_PIC_PARAM_S recv_param;
     std::memset(&recv_param, 0, sizeof(recv_param));
@@ -258,6 +277,9 @@ bool H264Encoder::initEncoder() {
     std::cout << "  VENC 输入虚拟尺寸: " << vir_width
               << "x" << vir_height
               << " | 输入缓冲: " << input_buffer_size << " 字节" << std::endl;
+    std::cout << "  VENC 低延迟通道参数: stream_buf_cnt=" << kVencStreamBufCnt
+              << " | max_strm_cnt=" << kVencMaxStrmCnt
+              << " | poll_wakeup_frm_cnt=" << kVencPollWakeUpFrmCnt << std::endl;
     RK_MPI_VENC_RequestIDR(channel_id, RK_TRUE);
     return true;
 }

@@ -14,8 +14,9 @@
 namespace {
 // 设置单个帧最大尺寸，防止异常长度把网关内存直接打爆。
 constexpr uint32_t MAX_FRAME_SIZE = 2 * 1024 * 1024;
-// 单个客户端允许堆积的最大完整帧数。
-constexpr size_t MAX_QUEUED_FRAMES = 120;
+// 低延迟模式下，把单个客户端允许堆积的完整帧数压得更小。
+// 30fps 下 15 帧大约是 0.5 秒，可明显抑制“越看越慢”的历史帧积压。
+constexpr size_t MAX_QUEUED_FRAMES = 15;
 // “协议嗅探”首包探测至少要读到 4 字节，才能判断是不是 "GET "。
 constexpr size_t PROBE_BYTES = 4;
 
@@ -54,6 +55,39 @@ bool containsNalType(const std::vector<uint8_t>& data, uint8_t nal_type) {
 
         offset = nal_index + 1;
     }
+}
+
+std::vector<uint8_t> extractBootstrapConfig(const std::vector<uint8_t>& data) {
+    std::vector<uint8_t> config;
+    size_t offset = 0;
+
+    while (true) {
+        size_t prefix_len = 0;
+        size_t start = findStartCode(data, offset, prefix_len);
+        if (start == std::string::npos) {
+            break;
+        }
+
+        size_t nal_index = start + prefix_len;
+        if (nal_index >= data.size()) {
+            break;
+        }
+
+        size_t next_prefix_len = 0;
+        size_t next_start = findStartCode(data, nal_index + 1, next_prefix_len);
+        size_t nal_end = next_start == std::string::npos ? data.size() : next_start;
+        uint8_t nal_type = data[nal_index] & 0x1F;
+
+        // 为新观众保留 H.264 启动所需的关键头：SPS / PPS，顺手保留 SEI。
+        if (nal_type == 7 || nal_type == 8 || nal_type == 6) {
+            config.insert(config.end(), data.begin() + static_cast<std::ptrdiff_t>(start),
+                          data.begin() + static_cast<std::ptrdiff_t>(nal_end));
+        }
+
+        offset = nal_index + 1;
+    }
+
+    return config;
 }
 }
 
@@ -172,6 +206,9 @@ void TcpServer::handleViewerRequest(int fd) {
 
     {
         std::lock_guard<std::mutex> lock(bootstrap_mtx);
+        if (!bootstrap_config.empty()) {
+            viewer->send_queue.push_back(bootstrap_config);
+        }
         if (!bootstrap_frame.empty()) {
             // [修改说明] 把最近一帧可起播关键帧也塞给新观众，减少“只见 VLC logo 不出画”的概率。
             viewer->send_queue.push_back(bootstrap_frame);
@@ -242,18 +279,24 @@ bool TcpServer::handleProducerBytes(int fd, const uint8_t* data, size_t size) {
 
 // [修改说明] 完整帧到达后，在这里做“关键帧缓存 + 广播”两件事。
 void TcpServer::handleCompleteFrame(const std::vector<uint8_t>& frame) {
+    std::vector<uint8_t> config = extractBootstrapConfig(frame);
+    if (!config.empty()) {
+        std::lock_guard<std::mutex> lock(bootstrap_mtx);
+        bootstrap_config = std::move(config);
+    }
+
     if (containsNalType(frame, 5)) {
         std::lock_guard<std::mutex> lock(bootstrap_mtx);
         bootstrap_frame = frame;
-        // [修改说明] 编码器已配置 repeat_headers，关键帧里通常会重复带 SPS/PPS。
-        // [修改说明] 因此缓存最近的 IDR 帧，通常就足够让新观众快速起播。
+        // [修改说明] 对硬编码链路不再假设“IDR 一定自带 SPS/PPS”。
+        // [修改说明] 现在由 bootstrap_config 单独缓存配置头，再与最近 IDR 组合给新观众起播。
     }
 
     queueFrameForViewers(frame);
 }
 
-// [修改说明] v2.5 原先队列满了会直接 pop 一个任意 chunk，容易把裸 H.264 字节流挖烂。
-// [修改说明] 这里改成：观众过慢就直接踢掉，绝不再破坏完整帧。
+// [修改说明] 低延迟优化：观众过慢时，不再继续累积历史帧，也不再直接踢掉。
+// [修改说明] 策略改为“保留正在发送的数据，丢弃最旧的未发送完整帧，优先追最新画面”。
 void TcpServer::queueFrameForViewers(const std::vector<uint8_t>& frame) {
     std::vector<int> dead_fds;
 
@@ -269,10 +312,27 @@ void TcpServer::queueFrameForViewers(const std::vector<uint8_t>& frame) {
             }
 
             if (viewer->send_queue.size() >= MAX_QUEUED_FRAMES) {
-                std::cerr << " 观众 [" << viewer->fd << "] 过慢，队列积压过多，直接清退，保护码流完整性！" << std::endl;
-                viewer->active = false;
-                dead_fds.push_back(viewer->fd);
-                continue;
+                size_t dropped_frames = 0;
+
+                if (viewer->current_offset == 0) {
+                    while (viewer->send_queue.size() >= MAX_QUEUED_FRAMES) {
+                        viewer->send_queue.pop_front();
+                        ++dropped_frames;
+                    }
+                } else {
+                    while (viewer->send_queue.size() >= MAX_QUEUED_FRAMES && viewer->send_queue.size() > 1) {
+                        auto stale_it = viewer->send_queue.begin();
+                        ++stale_it; // 保留当前正在发送的 chunk，只丢后面的历史完整帧。
+                        viewer->send_queue.erase(stale_it);
+                        ++dropped_frames;
+                    }
+                }
+
+                if (dropped_frames > 0) {
+                    std::cerr << " 观众 [" << viewer->fd
+                              << "] 出现积压，已丢弃 " << dropped_frames
+                              << " 帧旧数据，优先追最新画面。" << std::endl;
+                }
             }
 
             viewer->send_queue.push_back(frame);

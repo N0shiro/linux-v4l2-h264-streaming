@@ -56,6 +56,7 @@ private:
     std::atomic<bool> is_running;
 
     //  缓存最近一帧带 SPS/PPS/IDR 的关键数据，新观众接入时先补这帧，更容易立刻出画
+    std::vector<uint8_t> bootstrap_config;
     std::vector<uint8_t> bootstrap_frame;
     std::mutex bootstrap_mtx;
 
