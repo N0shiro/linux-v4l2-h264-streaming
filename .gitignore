@@ -1,6 +1,11 @@
 .vscode/
 camera/build/
+camera/build-aura/
 camera_gateway/build/
+camera_gateway/build-aura/
+dist-aura/
+**/build-aura-sdk/
+**/dist-aura-sdk/
 **/CMakeFiles/
 **/CMakeCache.txt
 **/Makefile
